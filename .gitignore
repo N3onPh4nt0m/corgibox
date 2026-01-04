@@ -1,0 +1,38 @@
+# Build artifacts
+/build
+/build-*
+/deployment/*.exe
+/deployment/*.dll
+*.exe
+*.dll
+*.obj
+*.o
+*.a
+*.lib
+
+# Qt generated files
+*.moc
+*.qrc
+ui_*.h
+moc_*.cpp
+qrc_*.cpp
+
+# IDE files
+.vs
+.idea
+*.pro.user*
+*.vcxproj
+*.sln
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+neko.log
+
+# Temporary files
+*~
+*.swp
+*.tmp

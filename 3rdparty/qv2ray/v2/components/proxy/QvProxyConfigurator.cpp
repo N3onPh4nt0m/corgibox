@@ -1,0 +1,311 @@
+#include "QvProxyConfigurator.hpp"
+
+#ifdef Q_OS_WIN
+//
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+//
+#include <wininet.h>
+#include <ras.h>
+#include <raserror.h>
+#include <vector>
+#endif
+
+#include <QStandardPaths>
+#include <QProcess>
+
+#include "3rdparty/fix_old_qt.h"
+#include "3rdparty/qv2ray/wrapper.hpp"
+#include "fmt/Preset.hpp"
+#include "main/NekoGui.hpp"
+
+#define QV_MODULE_NAME "SystemProxy"
+
+#define QSTRN(num) QString::number(num)
+
+namespace Qv2ray::components::proxy {
+
+    using ProcessArgument = QPair<QString, QStringList>;
+#ifdef Q_OS_MACOS
+    QStringList macOSgetNetworkServices() {
+        QProcess p;
+        p.setProgram("/usr/sbin/networksetup");
+        p.setArguments(QStringList{"-listallnetworkservices"});
+        p.start();
+        p.waitForStarted();
+        p.waitForFinished();
+        LOG(p.errorString());
+        auto str = p.readAllStandardOutput();
+        auto lines = SplitLines(str);
+        QStringList result;
+
+        // Start from 1 since first line is unneeded.
+        for (auto i = 1; i < lines.count(); i++) {
+            // * means disabled.
+            if (!lines[i].contains("*")) {
+                result << lines[i];
+            }
+        }
+
+        LOG("Found " + QSTRN(result.size()) + " network services: " + result.join(";"));
+        return result;
+    }
+#endif
+#ifdef Q_OS_WIN
+#define NO_CONST(expr) const_cast<wchar_t *>(expr)
+    // static auto DEFAULT_CONNECTION_NAME =
+    // NO_CONST(L"DefaultConnectionSettings");
+    ///
+    /// INTERNAL FUNCTION
+    bool __QueryProxyOptions() {
+        INTERNET_PER_CONN_OPTION_LIST List;
+        INTERNET_PER_CONN_OPTION Option[5];
+        //
+        unsigned long nSize = sizeof(INTERNET_PER_CONN_OPTION_LIST);
+        Option[0].dwOption = INTERNET_PER_CONN_AUTOCONFIG_URL;
+        Option[1].dwOption = INTERNET_PER_CONN_AUTODISCOVERY_FLAGS;
+        Option[2].dwOption = INTERNET_PER_CONN_FLAGS;
+        Option[3].dwOption = INTERNET_PER_CONN_PROXY_BYPASS;
+        Option[4].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
+        //
+        List.dwSize = sizeof(INTERNET_PER_CONN_OPTION_LIST);
+        List.pszConnection = nullptr; // NO_CONST(DEFAULT_CONNECTION_NAME);
+        List.dwOptionCount = 5;
+        List.dwOptionError = 0;
+        List.pOptions = Option;
+
+        if (!InternetQueryOption(nullptr, INTERNET_OPTION_PER_CONNECTION_OPTION, &List, &nSize)) {
+            LOG("InternetQueryOption failed, GLE=" + QSTRN(GetLastError()));
+        }
+
+        LOG("System default proxy info:");
+
+        if (Option[0].Value.pszValue != nullptr) {
+            LOG(QString::fromWCharArray(Option[0].Value.pszValue));
+        }
+
+        if ((Option[2].Value.dwValue & PROXY_TYPE_AUTO_PROXY_URL) == PROXY_TYPE_AUTO_PROXY_URL) {
+            LOG("PROXY_TYPE_AUTO_PROXY_URL");
+        }
+
+        if ((Option[2].Value.dwValue & PROXY_TYPE_AUTO_DETECT) == PROXY_TYPE_AUTO_DETECT) {
+            LOG("PROXY_TYPE_AUTO_DETECT");
+        }
+
+        if ((Option[2].Value.dwValue & PROXY_TYPE_DIRECT) == PROXY_TYPE_DIRECT) {
+            LOG("PROXY_TYPE_DIRECT");
+        }
+
+        if ((Option[2].Value.dwValue & PROXY_TYPE_PROXY) == PROXY_TYPE_PROXY) {
+            LOG("PROXY_TYPE_PROXY");
+        }
+
+        if (!InternetQueryOption(nullptr, INTERNET_OPTION_PER_CONNECTION_OPTION, &List, &nSize)) {
+            LOG("InternetQueryOption failed,GLE=" + QSTRN(GetLastError()));
+        }
+
+        if (Option[4].Value.pszValue != nullptr) {
+            LOG(QString::fromStdWString(Option[4].Value.pszValue));
+        }
+
+        INTERNET_VERSION_INFO Version;
+        nSize = sizeof(INTERNET_VERSION_INFO);
+        InternetQueryOption(nullptr, INTERNET_OPTION_VERSION, &Version, &nSize);
+
+        if (Option[0].Value.pszValue != nullptr) {
+            GlobalFree(Option[0].Value.pszValue);
+        }
+
+        if (Option[3].Value.pszValue != nullptr) {
+            GlobalFree(Option[3].Value.pszValue);
+        }
+
+        if (Option[4].Value.pszValue != nullptr) {
+            GlobalFree(Option[4].Value.pszValue);
+        }
+
+        return false;
+    }
+    bool __SetProxyOptions(LPWSTR proxy_full_addr, bool isPAC) {
+        INTERNET_PER_CONN_OPTION_LIST list;
+        DWORD dwBufSize = sizeof(list);
+        // Fill the list structure.
+        list.dwSize = sizeof(list);
+        // NULL == LAN, otherwise connectoid name.
+        list.pszConnection = nullptr;
+
+        if (nullptr == proxy_full_addr) {
+            LOG("Clearing system proxy");
+            //
+            list.dwOptionCount = 1;
+            list.pOptions = new INTERNET_PER_CONN_OPTION[1];
+
+            // Ensure that the memory was allocated.
+            if (nullptr == list.pOptions) {
+                // Return if the memory wasn't allocated.
+                return false;
+            }
+
+            // Set flags.
+            list.pOptions[0].dwOption = INTERNET_PER_CONN_FLAGS;
+            list.pOptions[0].Value.dwValue = PROXY_TYPE_DIRECT;
+        } else if (isPAC) {
+            LOG("Setting system proxy for PAC");
+            //
+            list.dwOptionCount = 2;
+            list.pOptions = new INTERNET_PER_CONN_OPTION[2];
+
+            if (nullptr == list.pOptions) {
+                return false;
+            }
+
+            // Set flags.
+            list.pOptions[0].dwOption = INTERNET_PER_CONN_FLAGS;
+            list.pOptions[0].Value.dwValue = PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL;
+            // Set proxy name.
+            list.pOptions[1].dwOption = INTERNET_PER_CONN_AUTOCONFIG_URL;
+            list.pOptions[1].Value.pszValue = proxy_full_addr;
+        } else {
+            LOG("Setting system proxy for Global Proxy");
+            //
+            list.dwOptionCount = 2;
+            list.pOptions = new INTERNET_PER_CONN_OPTION[2];
+
+            if (nullptr == list.pOptions) {
+                return false;
+            }
+
+            // Set flags.
+            list.pOptions[0].dwOption = INTERNET_PER_CONN_FLAGS;
+            list.pOptions[0].Value.dwValue = PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY;
+            // Set proxy name.
+            list.pOptions[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
+            list.pOptions[1].Value.pszValue = proxy_full_addr;
+            // Set proxy override.
+            // list.pOptions[2].dwOption = INTERNET_PER_CONN_PROXY_BYPASS;
+            // auto localhost = L"localhost";
+            // list.pOptions[2].Value.pszValue = NO_CONST(localhost);
+        }
+
+        // Set proxy for LAN.
+        if (!InternetSetOption(nullptr, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, dwBufSize)) {
+            LOG("InternetSetOption failed for LAN, GLE=" + QSTRN(GetLastError()));
+        }
+
+        RASENTRYNAME entry;
+        entry.dwSize = sizeof(entry);
+        std::vector<RASENTRYNAME> entries;
+        DWORD size = sizeof(entry), count;
+        LPRASENTRYNAME entryAddr = &entry;
+        auto ret = RasEnumEntries(nullptr, nullptr, entryAddr, &size, &count);
+        if (ERROR_BUFFER_TOO_SMALL == ret) {
+            entries.resize(count);
+            entries[0].dwSize = sizeof(RASENTRYNAME);
+            entryAddr = entries.data();
+            ret = RasEnumEntries(nullptr, nullptr, entryAddr, &size, &count);
+        }
+        if (ERROR_SUCCESS != ret) {
+            LOG("Failed to list entry names");
+            return false;
+        }
+
+        // Set proxy for each connectoid.
+        for (DWORD i = 0; i < count; ++i) {
+            list.pszConnection = entryAddr[i].szEntryName;
+            if (!InternetSetOption(nullptr, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, dwBufSize)) {
+                LOG("InternetSetOption failed for connectoid " + QString::fromWCharArray(list.pszConnection) + ", GLE=" + QSTRN(GetLastError()));
+            }
+        }
+
+        delete[] list.pOptions;
+        InternetSetOption(nullptr, INTERNET_OPTION_SETTINGS_CHANGED, nullptr, 0);
+        InternetSetOption(nullptr, INTERNET_OPTION_REFRESH, nullptr, 0);
+        return true;
+    }
+#endif
+
+    void SetSystemProxy(int httpPort, int socksPort) {
+        const QString &address = "127.0.0.1";
+        bool hasHTTP = (httpPort > 0 && httpPort < 65536);
+        bool hasSOCKS = (socksPort > 0 && socksPort < 65536);
+
+#ifdef Q_OS_WIN
+        if (!hasHTTP) {
+            LOG("Nothing?");
+            return;
+        } else {
+            LOG("Qv2ray will set system proxy to use HTTP");
+        }
+#else
+        if (!hasHTTP && !hasSOCKS) {
+            LOG("Nothing?");
+            return;
+        }
+
+        if (hasHTTP) {
+            LOG("Qv2ray will set system proxy to use HTTP");
+        }
+
+        if (hasSOCKS) {
+            LOG("Qv2ray will set system proxy to use SOCKS");
+        }
+#endif
+
+#ifdef Q_OS_WIN
+        QString str = Preset::Windows::system_proxy_format[0];
+        str = str.replace("{ip}", address)
+                  .replace("{http_port}", Int2String(httpPort))
+                  .replace("{socks_port}", Int2String(socksPort));
+        //
+        LOG("Windows proxy string: " + str);
+        auto proxyStrW = new WCHAR[str.length() + 1];
+        wcscpy(proxyStrW, str.toStdWString().c_str());
+        //
+        __QueryProxyOptions();
+
+        if (!__SetProxyOptions(proxyStrW, false)) {
+            LOG("Failed to set proxy.");
+        }
+
+        __QueryProxyOptions();
+#else
+
+        for (const auto &service: macOSgetNetworkServices()) {
+            LOG("Setting proxy for interface: " + service);
+            if (hasHTTP) {
+                QProcess::execute("/usr/sbin/networksetup", {"-setwebproxystate", service, "on"});
+                QProcess::execute("/usr/sbin/networksetup", {"-setsecurewebproxystate", service, "on"});
+                QProcess::execute("/usr/sbin/networksetup", {"-setwebproxy", service, address, QSTRN(httpPort)});
+                QProcess::execute("/usr/sbin/networksetup", {"-setsecurewebproxy", service, address, QSTRN(httpPort)});
+            }
+
+            if (hasSOCKS) {
+                QProcess::execute("/usr/sbin/networksetup", {"-setsocksfirewallproxystate", service, "on"});
+                QProcess::execute("/usr/sbin/networksetup", {"-setsocksfirewallproxy", service, address, QSTRN(socksPort)});
+            }
+        }
+
+#endif
+    }
+
+    void ClearSystemProxy() {
+        LOG("Clearing System Proxy");
+
+#ifdef Q_OS_WIN
+        if (!__SetProxyOptions(nullptr, false)) {
+            LOG("Failed to clear proxy.");
+        }
+#else
+        for (const auto &service: macOSgetNetworkServices()) {
+            LOG("Clearing proxy for interface: " + service);
+            QProcess::execute("/usr/sbin/networksetup", {"-setautoproxystate", service, "off"});
+            QProcess::execute("/usr/sbin/networksetup", {"-setwebproxystate", service, "off"});
+            QProcess::execute("/usr/sbin/networksetup", {"-setsecurewebproxystate", service, "off"});
+            QProcess::execute("/usr/sbin/networksetup", {"-setsocksfirewallproxystate", service, "off"});
+        }
+
+#endif
+    }
+} // namespace Qv2ray::components::proxy
